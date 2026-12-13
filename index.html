@@ -1179,7 +1179,7 @@
       els.nextBtn.disabled = true;
 
       try {
-        const res = await fetch("/api/equation", {
+        const res = await fetch("api/equation", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1238,7 +1238,7 @@
       els.submitBtn.disabled = true;
 
       try {
-        const res = await fetch("/api/check", {
+        const res = await fetch("api/check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1312,7 +1312,7 @@
     function navigateWithSettings(numVars, pictureMode) {
       const picParam = pictureMode ? "1" : "0";
       window.location.assign(
-        `/?vars=${encodeURIComponent(numVars)}&picture=${picParam}`
+        `?vars=${encodeURIComponent(numVars)}&picture=${picParam}`
       );
     }
 
