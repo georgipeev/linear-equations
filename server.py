@@ -102,6 +102,128 @@ def _format_solution_summary(solutions: dict[str, int], variables: list[str]) ->
     return ", ".join(f"{var} = {solutions[var]}" for var in variables)
 
 
+def _parse_guesses(
+    body: dict[str, Any], variables: list[str]
+) -> dict[str, int] | None:
+    raw_answers = body.get("answers")
+    if isinstance(raw_answers, dict):
+        parsed: dict[str, int] = {}
+        for var in variables:
+            val = _parse_int_answer(raw_answers.get(var))
+            if val is None:
+                return None
+            parsed[var] = val
+        return parsed
+
+    if len(variables) == 1 and "answer" in body:
+        val = _parse_int_answer(body.get("answer"))
+        if val is not None:
+            return {variables[0]: val}
+    return None
+
+
+def _evaluate_check_request(
+    store: ProblemStore, body: dict[str, Any]
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    problem_id = body.get("problem_id")
+    if not isinstance(problem_id, str) or not problem_id:
+        return HTTPStatus.BAD_REQUEST, {"error": "Missing problem_id."}
+
+    session = store.get(problem_id)
+    if session is None:
+        return (
+            HTTPStatus.NOT_FOUND,
+            {"error": "Equation session expired. Please load a new problem."},
+        )
+
+    prob = session.problem
+    guesses = _parse_guesses(body, prob.variables)
+    if guesses is None:
+        var_list = ", ".join(prob.variables)
+        return (
+            HTTPStatus.BAD_REQUEST,
+            {
+                "error": f"Please enter a valid whole integer for each variable ({var_list})."
+            },
+        )
+
+    with store._lock:
+        if session.finished:
+            return (
+                HTTPStatus.CONFLICT,
+                {"error": "This problem is already finished. Load a new one."},
+            )
+
+        is_correct = all(guesses[var] == prob.solutions[var] for var in prob.variables)
+        if is_correct:
+            session.finished = True
+            next_session = ProblemSession(
+                problem_id=uuid.uuid4().hex,
+                problem=generate_problem(
+                    prob.num_vars, picture_mode=session.picture_mode
+                ),
+                picture_mode=session.picture_mode,
+            )
+            store._sessions[next_session.problem_id] = next_session
+            while len(store._sessions) > store._capacity:
+                store._sessions.popitem(last=False)
+
+            sol_text = _format_solution_summary(prob.solutions, prob.variables)
+            return (
+                HTTPStatus.OK,
+                {
+                    "correct": True,
+                    "num_vars": prob.num_vars,
+                    "variables": list(prob.variables),
+                    "equations": list(prob.equations),
+                    "solutions": dict(prob.solutions),
+                    "attempts": session.attempts,
+                    "max_attempts": session.max_attempts,
+                    "message": f"Congratulations! {sol_text} is correct.",
+                    "next_problem": next_session.public_payload(),
+                },
+            )
+
+        session.attempts += 1
+        session.wrong_guesses.append(guesses)
+        revealed = session.attempts >= session.max_attempts
+        if revealed:
+            session.finished = True
+
+        payload: dict[str, Any] = {
+            "correct": False,
+            "attempts": session.attempts,
+            "max_attempts": session.max_attempts,
+            "revealed": revealed,
+            "wrong_guesses": list(session.wrong_guesses),
+        }
+
+        if revealed:
+            payload.update(
+                {
+                    "num_vars": prob.num_vars,
+                    "variables": list(prob.variables),
+                    "equations": list(prob.equations),
+                    "solutions": dict(prob.solutions),
+                    "steps": [step.to_dict() for step in prob.steps],
+                    "verification": prob.verification,
+                    "message": (
+                        f"You've used all {session.max_attempts} attempts. "
+                        "Review the step-by-step solution below."
+                    ),
+                }
+            )
+        else:
+            remaining = session.max_attempts - session.attempts
+            noun = "attempt" if remaining == 1 else "attempts"
+            guess_text = _format_solution_summary(guesses, prob.variables)
+            payload["message"] = (
+                f"Not quite! ({guess_text}) isn't right — {remaining} {noun} remaining."
+            )
+
+        return HTTPStatus.OK, payload
+
+
 class LinearEquationHandler(BaseHTTPRequestHandler):
     """HTTP handler serving the web app and JSON API."""
 
@@ -233,26 +355,6 @@ class LinearEquationHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
-    def _parse_guesses(
-        self, body: dict[str, Any], variables: list[str]
-    ) -> dict[str, int] | None:
-        raw_answers = body.get("answers")
-        if isinstance(raw_answers, dict):
-            parsed: dict[str, int] = {}
-            for var in variables:
-                val = _parse_int_answer(raw_answers.get(var))
-                if val is None:
-                    return None
-                parsed[var] = val
-            return parsed
-
-        # Support single-variable payload {"answer": "..."} as well.
-        if len(variables) == 1 and "answer" in body:
-            val = _parse_int_answer(body.get("answer"))
-            if val is not None:
-                return {variables[0]: val}
-        return None
-
     def _handle_check(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -262,118 +364,115 @@ class LinearEquationHandler(BaseHTTPRequestHandler):
             )
             return
 
-        problem_id = body.get("problem_id")
-        if not isinstance(problem_id, str) or not problem_id:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "Missing problem_id."},
-            )
-            return
-
-        session = self.store.get(problem_id)
-        if session is None:
-            self._send_json(
-                HTTPStatus.NOT_FOUND,
-                {"error": "Equation session expired. Please load a new problem."},
-            )
-            return
-
-        prob = session.problem
-        guesses = self._parse_guesses(body, prob.variables)
-        if guesses is None:
-            var_list = ", ".join(prob.variables)
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {
-                    "error": f"Please enter a valid whole integer for each variable ({var_list})."
-                },
-            )
-            return
-
-        with self.store._lock:
-            if session.finished:
-                self._send_json(
-                    HTTPStatus.CONFLICT,
-                    {"error": "This problem is already finished. Load a new one."},
-                )
-                return
-
-            is_correct = all(
-                guesses[var] == prob.solutions[var] for var in prob.variables
-            )
-            if is_correct:
-                session.finished = True
-                next_session = ProblemSession(
-                    problem_id=uuid.uuid4().hex,
-                    problem=generate_problem(
-                        prob.num_vars, picture_mode=session.picture_mode
-                    ),
-                    picture_mode=session.picture_mode,
-                )
-                self.store._sessions[next_session.problem_id] = next_session
-                while len(self.store._sessions) > self.store._capacity:
-                    self.store._sessions.popitem(last=False)
-
-                sol_text = _format_solution_summary(prob.solutions, prob.variables)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "correct": True,
-                        "num_vars": prob.num_vars,
-                        "variables": list(prob.variables),
-                        "equations": list(prob.equations),
-                        "solutions": dict(prob.solutions),
-                        "attempts": session.attempts,
-                        "max_attempts": session.max_attempts,
-                        "message": f"Congratulations! {sol_text} is correct.",
-                        "next_problem": next_session.public_payload(),
-                    },
-                )
-                return
-
-            session.attempts += 1
-            session.wrong_guesses.append(guesses)
-            revealed = session.attempts >= session.max_attempts
-            if revealed:
-                session.finished = True
-
-            payload: dict[str, Any] = {
-                "correct": False,
-                "attempts": session.attempts,
-                "max_attempts": session.max_attempts,
-                "revealed": revealed,
-                "wrong_guesses": list(session.wrong_guesses),
-            }
-
-            if revealed:
-                payload.update(
-                    {
-                        "num_vars": prob.num_vars,
-                        "variables": list(prob.variables),
-                        "equations": list(prob.equations),
-                        "solutions": dict(prob.solutions),
-                        "steps": [step.to_dict() for step in prob.steps],
-                        "verification": prob.verification,
-                        "message": (
-                            f"You've used all {session.max_attempts} attempts. "
-                            "Review the step-by-step solution below."
-                        ),
-                    }
-                )
-            else:
-                remaining = session.max_attempts - session.attempts
-                noun = "attempt" if remaining == 1 else "attempts"
-                guess_text = _format_solution_summary(guesses, prob.variables)
-                payload["message"] = (
-                    f"Not quite! ({guess_text}) isn't right — {remaining} {noun} remaining."
-                )
-
-            self._send_json(HTTPStatus.OK, payload)
+        status, payload = _evaluate_check_request(self.store, body)
+        self._send_json(status, payload)
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+try:
+    from fastapi import FastAPI, Request as _FastAPIRequest
+    from fastapi.responses import FileResponse as _FastAPIFileResponse
+    from fastapi.responses import JSONResponse as _FastAPIJSONResponse
+except ImportError:
+    _FastAPIRequest = None  # type: ignore[assignment]
+
+
+def create_asgi_app():
+    """Optional FastAPI app used when mounted inside webhub."""
+    if _FastAPIRequest is None:
+        return None
+
+    asgi_app = FastAPI(title="Linear Equation Trainer")
+    store = LinearEquationHandler.store
+
+    @asgi_app.get("/")
+    async def index():
+        return _FastAPIFileResponse(
+            str(INDEX_PATH), headers={"Cache-Control": "no-store"}
+        )
+
+    @asgi_app.get("/api/health")
+    async def health():
+        return {"status": "ok"}
+
+    @asgi_app.get("/api/equation")
+    async def get_equation(vars: int = 1, picture: str = "0"):
+        num_vars = _parse_num_vars(vars)
+        if num_vars is None:
+            return _FastAPIJSONResponse(
+                {"error": f"vars must be an integer from {MIN_VARS} to {MAX_VARS}."},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        pic = picture.strip().lower() in ("1", "true", "yes", "on")
+        session = store.create(num_vars, picture_mode=pic)
+        return _FastAPIJSONResponse(
+            session.public_payload(), headers={"Cache-Control": "no-store"}
+        )
+
+    @asgi_app.post("/api/equation")
+    async def post_equation(request: _FastAPIRequest):
+        raw_body = await request.body()
+        if not raw_body:
+            body: dict[str, Any] = {}
+        else:
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return _FastAPIJSONResponse(
+                    {"error": "Invalid JSON request body."},
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+            if not isinstance(body, dict):
+                return _FastAPIJSONResponse(
+                    {"error": "Invalid JSON request body."},
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+
+        raw_vars = body.get("num_vars", request.query_params.get("vars", 1))
+        num_vars = _parse_num_vars(raw_vars)
+        if num_vars is None:
+            return _FastAPIJSONResponse(
+                {"error": f"num_vars must be an integer from {MIN_VARS} to {MAX_VARS}."},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        pic_raw = body.get("picture_mode", request.query_params.get("picture", False))
+        pic = (
+            pic_raw
+            if isinstance(pic_raw, bool)
+            else str(pic_raw).strip().lower() in ("1", "true", "yes", "on")
+        )
+        session = store.create(num_vars, picture_mode=pic)
+        return _FastAPIJSONResponse(
+            session.public_payload(), headers={"Cache-Control": "no-store"}
+        )
+
+    @asgi_app.post("/api/check")
+    async def post_check(request: _FastAPIRequest):
+        try:
+            body = await request.json()
+        except Exception:
+            return _FastAPIJSONResponse(
+                {"error": "Invalid JSON request body."},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        if not isinstance(body, dict):
+            return _FastAPIJSONResponse(
+                {"error": "Invalid JSON request body."},
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        status, payload = _evaluate_check_request(store, body)
+        return _FastAPIJSONResponse(
+            payload, status_code=status, headers={"Cache-Control": "no-store"}
+        )
+
+    return asgi_app
+
+
+app = create_asgi_app()
 
 
 def main() -> None:

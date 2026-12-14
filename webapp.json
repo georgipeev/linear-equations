@@ -1,0 +1,10 @@
+{
+  "slug": "math",
+  "title": "Linear Equation Trainer",
+  "description": "Solve 1-to-5 variable linear equations and systems with picture mode, instant feedback, and step-by-step elimination walkthroughs.",
+  "author": "Georgi",
+  "icon": "🧮",
+  "accent": "#38bdf8",
+  "entry": "server.py",
+  "app_attr": "app"
+}
