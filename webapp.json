@@ -4,6 +4,7 @@
   "description": "Solve 1-to-5 variable linear equations and systems with picture mode, instant feedback, and step-by-step elimination walkthroughs.",
   "author": "Georgi",
   "icon": "🧮",
+  "banner": "card_banner.jpg",
   "accent": "#38bdf8",
   "entry": "server.py",
   "app_attr": "app"
